@@ -217,6 +217,7 @@ class MonitorService:
         div = anchor_divergence(
             base, ref, seg.plan, k=self.config.threshold_k,
             bands=bands_for(self.config.region), min_score=self.policy.freeze_score,
+            policy=self.config.policy, segment=seg.name,
         )
         report = drift_report(ref, base)
         self.anchor_status[seg.name] = {
@@ -264,6 +265,17 @@ class MonitorService:
         }
         self._drift_buf.pop(seg.name, None)
 
+    def _score_sweep(self, spectrum, base, seg) -> list[Finding]:
+        return sweep_findings(
+            spectrum,
+            base,
+            seg.plan,
+            k=self.config.threshold_k,
+            bands=bands_for(self.config.region),
+            policy=self.config.policy,
+            segment=seg.name,
+        )
+
     def _alert_grade(self, findings: list[Finding]) -> list[Finding]:
         return [f for f in findings if f.score >= self.policy.freeze_score]
 
@@ -304,12 +316,7 @@ class MonitorService:
         learned_over: list[float] = []
         if old is not None:
             for s in spectra:
-                hits = self._alert_grade(
-                    sweep_findings(
-                        s, old, seg.plan, k=self.config.threshold_k,
-                        bands=bands_for(self.config.region),
-                    )
-                )
+                hits = self._alert_grade(self._score_sweep(s, old, seg))
                 for h in hits:
                     self.gate.note_hit(seg.name, now, h.candidate.center_freq_hz)
                     learned_over.append(h.candidate.center_freq_hz)
@@ -450,17 +457,7 @@ class MonitorService:
             try:
                 spectrum = next(iter(self.device.sweep(seg.plan, cycles=1)))
                 base = self.baselines.get(seg.name)
-                findings = (
-                    sweep_findings(
-                        spectrum,
-                        base,
-                        seg.plan,
-                        k=self.config.threshold_k,
-                        bands=bands_for(self.config.region),
-                    )
-                    if base
-                    else []
-                )
+                findings = self._score_sweep(spectrum, base, seg) if base else []
                 if base:
                     findings = self.trackers[seg.name].update(findings)
                 self.last_run[seg.name] = now

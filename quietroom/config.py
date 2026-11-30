@@ -27,8 +27,9 @@ from quietroom.configschema import (
     unknown_key_issue,
 )
 from quietroom.engine.plan import DEFAULT_START_HZ, DEFAULT_STOP_HZ, SweepPlan
+from quietroom.policy import AllowEntry, BlockEntry, Policy
+from quietroom.radio.limits import DEFAULT_BIN_HZ, MAX_HZ, MIN_HZ
 from quietroom.node.rebaseline import RebaselinePolicy
-from quietroom.radio.limits import DEFAULT_BIN_HZ
 
 __all__ = [
     "ConfigError",
@@ -130,7 +131,18 @@ FLEET_FIELDS = {
     # Per tick: no new upload starts after this many seconds.
     "flush_budget_s": Field("float", 15.0, lo=0, lo_open=True, hi=30.0),
 }
-SECTIONS = ("node", "segments", "store", "alerts", "baseline", "fleet")
+SECTIONS = ("node", "segments", "store", "alerts", "baseline", "fleet", "allow", "block")
+
+POLICY_FIELDS = {
+    "start_hz": Field("freq", None),
+    "start": Field("freq", None),
+    "stop_hz": Field("freq", None),
+    "stop": Field("freq", None),
+    "label": Field("str", ""),
+    "segment": Field("str", ""),
+}
+
+
 
 
 def _raise(issues: list[ConfigIssue]) -> None:
@@ -399,6 +411,8 @@ class NodeConfig:
     alert_flush_budget_s: float = 15.0
     # One budget for the final flush of all outboxes when the daemon stops.
     shutdown_flush_s: float = 30.0
+    # Operator-authored allow/block lists; empty means scores are unchanged.
+    policy: Policy = field(default_factory=Policy)
 
     @property
     def fleet_base_url(self) -> str:
@@ -429,6 +443,9 @@ class NodeConfig:
         email = None
         if isinstance(raw_alerts, dict) and "email" in raw_alerts:
             email = EmailConfig._parse(raw_alerts["email"], issues)
+        policy = cls._policy(
+            d.get("allow", []), d.get("block", []), [s.name for s in segs], issues
+        )
         _raise(issues)
         return cls(
             n["id"],
@@ -452,6 +469,7 @@ class NodeConfig:
             alert_max_age_s=alerts["max_age_s"],
             alert_flush_budget_s=alerts["flush_budget_s"],
             shutdown_flush_s=n["shutdown_flush_s"],
+            policy=policy,
         )
 
     @staticmethod
@@ -479,6 +497,84 @@ class NodeConfig:
                 )
             seen.add(s.name)
         return tuple(segs)
+
+    @staticmethod
+    def _policy(
+        raw_allow: Any, raw_block: Any, segment_names: list[str], issues: list[ConfigIssue]
+    ) -> Policy:
+        allow = NodeConfig._policy_entries(
+            raw_allow, "allow", AllowEntry, "allowed", segment_names, issues
+        )
+        block = NodeConfig._policy_entries(
+            raw_block, "block", BlockEntry, "blocked", segment_names, issues
+        )
+        return Policy(allow, block)
+
+    @staticmethod
+    def _policy_entries(
+        raw: Any,
+        key: str,
+        cls: type,
+        default_label: str,
+        segment_names: list[str],
+        issues: list[ConfigIssue],
+    ) -> list:
+        if raw in (None, []):
+            return []
+        if not isinstance(raw, list):
+            issues.append(
+                ConfigIssue(key, f"must be an array of tables ([[{key}]] blocks)")
+            )
+            return []
+        out = []
+        for i, item in enumerate(raw):
+            prefix = f"{key}[{i}]"
+            n = len(issues)
+            if not isinstance(item, dict):
+                issues.append(ConfigIssue(prefix, "must be a table"))
+                continue
+            v = check_section(prefix, item, POLICY_FIELDS, issues)
+            if len(issues) > n:
+                continue
+            hz: dict[str, int] = {}
+            for long, short in (("start_hz", "start"), ("stop_hz", "stop")):
+                if long in item and short in item:
+                    issues.append(
+                        ConfigIssue(
+                            join(prefix, short), f"give either {long} or {short}, not both"
+                        )
+                    )
+                elif long not in item and short not in item:
+                    issues.append(
+                        ConfigIssue(join(prefix, long), f"is required ({long} or {short})")
+                    )
+                else:
+                    hz[long] = v[long] if long in item else v[short]
+            if len(issues) > n or "start_hz" not in hz or "stop_hz" not in hz:
+                continue
+            start, stop = hz["start_hz"], hz["stop_hz"]
+            if not (MIN_HZ <= start < stop <= MAX_HZ):
+                issues.append(
+                    ConfigIssue(
+                        join(prefix, "start_hz"),
+                        f"need MIN_HZ <= start < stop <= MAX_HZ ({MIN_HZ}-{MAX_HZ} Hz), "
+                        f"got {start}-{stop}",
+                    )
+                )
+                continue
+            seg = v.get("segment") or None
+            if seg and seg not in segment_names:
+                issues.append(
+                    ConfigIssue(
+                        join(prefix, "segment"),
+                        f"unknown segment {seg!r} "
+                        f"(configured: {', '.join(segment_names) or 'none'})",
+                    )
+                )
+                continue
+            label = v.get("label") or default_label
+            out.append(cls(start, stop, label, seg))
+        return out
 
     def to_dict(self):
         return {
@@ -548,6 +644,22 @@ def config_warnings(cfg: NodeConfig) -> list[str]:
         out.append(
             f"node.poll_s = {cfg.poll_s:g} is longer than the interval of segment(s) "
             f"{', '.join(late)}; they will run at most every {cfg.poll_s:g} s"
+        )
+
+    allow, block = cfg.policy.allow, cfg.policy.block
+    overlaps = []
+    for a in allow:
+        for b in block:
+            if a.stop_hz < b.start_hz or b.stop_hz < a.start_hz:
+                continue
+            if a.segment and b.segment and a.segment != b.segment:
+                continue
+            overlaps.append(f"{a.label!r} / {b.label!r}")
+    if overlaps:
+        out.append(
+            "an [[allow]] range overlaps a [[block]] range ("
+            + ", ".join(overlaps)
+            + "); block wins for a frequency that matches both"
         )
     return out
 
