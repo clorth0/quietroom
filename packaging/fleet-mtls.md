@@ -183,6 +183,25 @@ not before 2027-04-01.** Until then:
 - legacy-mode nodes print the warning with the plan to stderr at startup, and keep
   it in `health.fleet_warnings`.
 
+
+## Persistence and the operator view
+
+Heartbeats and ingested events are stored in SQLite (`--store`, default
+`central.db`, WAL). A restart of `quietroom-central` keeps the fleet.
+`--max-events` (default 10000) drops the oldest events when the cap is
+reached. `/healthz.legacy_token_writes` stays a process counter and resets
+on restart, as above.
+
+`GET /` is a read-only HTML view of live/stale status, last finding, parked
+alerts, and certificate expiry. It needs `QUIETROOM_CENTRAL_READ_TOKEN` (16+
+characters) as `Authorization: Bearer ...` or a session cookie set by
+`POST /session`. There is no `?token=` query parameter (tokens in URLs leak
+into logs). The view is Host-locked to loopback (`127.0.0.1`, `localhost`,
+`[::1]`) unless you pass `--allow-remote --view-host <name>` and the token
+is set. That flag does **not** change the node-facing `--host` bind (default
+`0.0.0.0`). `/healthz` and `GET /api/v1/*` are not locked to a localhost Host
+header; API reads still need the read token.
+
 ## Not covered yet
 
 - No CRL/OCSP. Revocation is the deny list above plus short-lived certificates.

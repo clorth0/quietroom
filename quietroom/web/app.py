@@ -10,7 +10,7 @@ from flask_socketio import SocketIO
 from quietroom.bands import REGIONS
 from quietroom.engine.plan import SweepPlan, format_freq_hz
 from quietroom.radio.recorded import streaming_demo_device
-from quietroom.web.bind import Bind, LocalBind, origin_checker, resolve_bind
+from quietroom.web.bind import Bind, LocalBind, http_host_name, origin_checker, resolve_bind
 from quietroom.web.commands import CommandContext, dispatch
 from quietroom.web.session import ScanSession
 from quietroom.web.token import TOKEN_COOKIE, request_token_accepted, token_matches
@@ -53,7 +53,7 @@ def create_app(
     @app.before_request
     def _guard():
         # Host check defeats DNS rebinding (evil.example resolving to 127.0.0.1).
-        if (request.host.rsplit(":", 1)[0].strip("[]")) not in allowed_hosts:
+        if http_host_name(request.host) not in allowed_hosts:
             abort(403)
         if not request_token_accepted(token):
             abort(403)

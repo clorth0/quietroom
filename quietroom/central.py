@@ -25,8 +25,9 @@ Auth model (``require_client_cert=True``, the deployment mode):
 ``require_client_cert=False`` keeps the pre-mTLS behaviour (one shared token for
 everything, or no auth at all when ``token`` is None) for tests and local use.
 
-State is in-memory by design for this MVP — the Store schema is the persistence
-path when central grows up.
+Heartbeats and events are persisted in SQLite when ``store`` is provided
+(production ``main()`` always opens ``--store``, default ``central.db``).
+``store=None`` keeps the in-memory registry that existing unit tests use.
 """
 
 from __future__ import annotations
@@ -43,9 +44,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, abort, g, request
+from flask import Flask, Response, abort, g, redirect, request
 from werkzeug.serving import BaseWSGIServer, WSGIRequestHandler, make_server
 
+from quietroom.centralstore import CentralStore, DEFAULT_MAX_EVENTS, load_into
+from quietroom.centralview import VIEW_COOKIE, render_view, token_form
 from quietroom.fleet import (
     DAY_S,
     DEFAULT_CERT_WARN_DAYS,
@@ -57,6 +60,8 @@ from quietroom.fleet import (
     cert_expiry_warning,
     identity_from_peer_cert,
 )
+from quietroom.web.bind import Bind, LocalBind, http_host_name, origin_checker, resolve_bind
+from quietroom.web.token import token_matches
 
 PEER_CERT_ENVIRON = "quietroom.peer_cert"
 LEGACY_TOKEN_ENV = "QUIETROOM_CENTRAL_TOKEN"
@@ -199,6 +204,8 @@ def create_central_app(
     read_token: str | None = None,
     deny_list: DenyList | None = None,
     cert_warn_days: float = DEFAULT_CERT_WARN_DAYS,
+    store: CentralStore | None = None,
+    view_bind: Bind | None = None,
 ) -> Flask:
     if deny_list is not None and not require_client_cert:
         raise ValueError("a deny list identifies nodes by client certificate UUID; it needs "
@@ -213,16 +220,39 @@ def create_central_app(
     warn_s = cert_warn_days * DAY_S
     app.central_nodes = nodes  # type: ignore[attr-defined]
     app.central_events = events  # type: ignore[attr-defined]
+    app.central_store = store  # type: ignore[attr-defined]
+    if store is not None:
+        load_into(store, nodes, events, cert_not_after)
+    bind = view_bind or LocalBind()
+    state_lock = threading.Lock()
+
+    def _reload() -> None:
+        if store is not None:
+            load_into(store, nodes, events, cert_not_after)
 
     def _cert(key: str, now: float) -> dict[str, Any] | None:
         na = cert_not_after.get(key)
         return None if na is None else cert_expiry(na, now, warn_s)
+
+    def _view_host_ok() -> bool:
+        return http_host_name(request.host) in bind.allowed_hosts
+
+    def _operator_ok() -> bool:
+        if not read_token:
+            return False
+        if _bearer_ok(read_token):
+            return True
+        return token_matches(request.cookies.get(VIEW_COOKIE) or "", read_token)
 
     @app.before_request
     def _auth():
         g.node_uuid = None
         g.auth = None
         g.not_after = None
+        if request.path in {"/", "/session"}:
+            if not _view_host_ok():
+                abort(403)
+            return None
         if request.path == "/healthz":
             return None
         denied: frozenset[str] = frozenset()
@@ -287,66 +317,145 @@ def create_central_app(
         if g.node_uuid is None:
             rec.pop("node_uuid", None)  # unauthenticated claim; never stored
         key = g.node_uuid or str(d["node_id"])
-        nodes[key] = rec
+        with state_lock:
+            nodes[key] = rec
+            if g.not_after is not None:
+                cert_not_after[key] = g.not_after
+            else:
+                cert_not_after.pop(key, None)
+            if store is not None:
+                store.upsert_node(key, nodes[key], cert_not_after.get(key))
+            n_nodes = len(nodes)
         if g.not_after is not None:
-            cert_not_after[key] = g.not_after
             status = cert_expiry(g.not_after, warn_s=warn_s)
             msg = cert_expiry_warning(status)
             if msg and key not in warned_expiry:
                 warned_expiry.add(key)
                 _warn(f"node {key} ({rec.get('node_id')}): {msg}")
-        else:
-            cert_not_after.pop(key, None)
-        return {"ok": True, "nodes": len(nodes)}
+        return {"ok": True, "nodes": n_nodes}
 
     @app.post("/api/v1/events")
     def ingest():
         d = request.get_json(force=True)
         bound = _bound(d)
+        added: list[dict[str, Any]] = []
         for e in d.get("events", []):
             rec = {**e, **bound}
             if g.node_uuid is None:
                 rec.pop("node_uuid", None)  # unauthenticated claim; never stored
-            events.append(rec)
-        return {"ok": True, "stored": len(events)}
+            added.append(rec)
+        with state_lock:
+            if store is not None:
+                if added:
+                    store.add_events(added)
+                events.clear()
+                events.extend(store.list_events())
+            else:
+                events.extend(added)
+            stored = len(events)
+        return {"ok": True, "stored": stored}
 
     @app.get("/api/v1/nodes")
     def list_nodes():
         now = time.time()
         revoked = deny_list.last_good() if deny_list is not None else frozenset()
-        out = [
-            {
-                **n,
-                "stale": now - n.get("timestamp", 0) > stale_after_s,
-                "cert": _cert(key, now),  # from the TLS handshake; never the body's claim
-                "revoked": key in revoked,
-            }
-            for key, n in nodes.items()
-        ]
+        with state_lock:
+            _reload()
+            out = [
+                {
+                    **n,
+                    "stale": now - n.get("timestamp", 0) > stale_after_s,
+                    "cert": _cert(key, now),  # from the TLS handshake; never the body's claim
+                    "revoked": key in revoked,
+                }
+                for key, n in nodes.items()
+            ]
         return {"nodes": out}
 
     @app.get("/api/v1/events")
     def list_events():
         node = request.args.get("node_id")
         node_uuid = request.args.get("node_uuid")
-        return {
-            "events": [
+        with state_lock:
+            _reload()
+            ev = [
                 e
                 for e in events
                 if (node is None or e.get("node_id") == node)
                 and (node_uuid is None or e.get("node_uuid") == node_uuid)
             ]
-        }
+        return {"events": ev}
+
+    def _view_headers(resp):
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+        )
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        return resp
+
+    @app.get("/")
+    def operator_view():
+        if not read_token:
+            abort(403)
+        if not _operator_ok():
+            return _view_headers(Response(token_form(), mimetype="text/html", status=401))
+        now = time.time()
+        revoked = deny_list.last_good() if deny_list is not None else frozenset()
+        with state_lock:
+            _reload()
+            listing = [
+                {
+                    **n,
+                    "stale": now - n.get("timestamp", 0) > stale_after_s,
+                    "cert": _cert(key, now),
+                    "revoked": key in revoked,
+                }
+                for key, n in nodes.items()
+            ]
+            ev = list(events)
+        page = render_view(
+            nodes=listing,
+            events=ev,
+            now=now,
+            stale_after_s=stale_after_s,
+            cert_of=_cert,
+            revoked=revoked,
+            legacy_token_writes=counters["legacy_token_writes"],
+            warn_s=warn_s,
+        )
+        return _view_headers(Response(page, mimetype="text/html"))
+
+    @app.route("/session", methods=["POST"])
+    def operator_session():
+        if not read_token:
+            abort(403)
+        if not origin_checker(bind)(request.headers.get("Origin", "")):
+            abort(403)
+        given = request.form.get("token", "")
+        if not token_matches(given, read_token):
+            return _view_headers(Response(token_form(), mimetype="text/html", status=401))
+        resp = redirect("/")
+        resp.set_cookie(
+            VIEW_COOKIE, read_token, httponly=True, samesite="Strict",
+            secure=request.is_secure,
+        )
+        return _view_headers(resp)
 
     @app.get("/healthz")
     def healthz():
         now = time.time()
         deny = deny_list.status() if deny_list is not None else None
-        expiring = sum(1 for k in nodes if (_cert(k, now) or {}).get("expiring"))
+        with state_lock:
+            _reload()
+            n_nodes = len(nodes)
+            n_events = len(events)
+            expiring = sum(1 for k in nodes if (_cert(k, now) or {}).get("expiring"))
         return {
             "ok": deny is None or deny["error"] is None,
-            "nodes": len(nodes),
-            "events": len(events),
+            "nodes": n_nodes,
+            "events": n_events,
             "certs_expiring": expiring,
             "deny_list": deny,
             "legacy_token_writes": counters["legacy_token_writes"],
@@ -403,6 +512,9 @@ def build_central(
     stale_after_s: float = 180,
     deny_list: str | None = None,
     cert_warn_days: float = DEFAULT_CERT_WARN_DAYS,
+    store_path: str | os.PathLike[str] | None = None,
+    max_events: int = DEFAULT_MAX_EVENTS,
+    view_bind: Bind | None = None,
 ) -> tuple[Flask, ssl.SSLContext, str]:
     """App + TLS context for ``quietroom-central``; returns a human-readable mode too.
 
@@ -427,6 +539,7 @@ def build_central(
             f"${LEGACY_TOKEN_ENV} can post as any node, and the deny list cannot revoke it. "
             "Migrate nodes to mTLS: packaging/fleet-mtls.md"
         )
+    store = CentralStore(Path(store_path), max_events=max_events) if store_path else None
     app = create_central_app(
         legacy,
         stale_after_s,
@@ -434,6 +547,8 @@ def build_central(
         read_token=read_token,
         deny_list=deny,
         cert_warn_days=cert_warn_days,
+        store=store,
+        view_bind=view_bind,
     )
     certless = legacy is not None or read_token is not None
     ctx = server_tls_context(cert, key, client_ca, require_client_cert=not certless)
@@ -451,6 +566,8 @@ def check_central_config(
     cert: str, key: str, client_ca: str, *, allow_legacy_token: bool, env: dict[str, str],
     deny_list: str | None = None,
     cert_warn_days: object = int(DEFAULT_CERT_WARN_DAYS),
+    store_path: str | os.PathLike[str] | None = None,
+    max_events: int = DEFAULT_MAX_EVENTS,
 ) -> dict[str, Any]:
     """Side-effect-free audit for ``quietroom-central --check-config``.
 
@@ -498,6 +615,24 @@ def check_central_config(
         parse_cert_warn_days(cert_warn_days)
     except ValueError as e:
         r.check("--cert-warn-days in range", False, str(e))
+    if store_path:
+        parent = Path(store_path).expanduser().parent
+        if str(parent) == "":
+            parent = Path(".")
+        if not parent.exists() or not os.access(parent, os.W_OK):
+            r.check("store path", False, f"--store {store_path}: directory not writable")
+        else:
+            try:
+                if Path(store_path).exists():
+                    CentralStore(Path(store_path), max_events=max_events).close()
+                r.check("store path", True, detail=str(store_path))
+            except (OSError, ValueError) as e:
+                r.check("store path", False, f"--store: {e}")
+    try:
+        if max_events is not None and (isinstance(max_events, bool) or int(max_events) < 1):
+            raise ValueError(max_events)
+    except (TypeError, ValueError):
+        r.check("max_events", False, f"--max-events must be an integer >= 1, got {max_events!r}")
     return r.as_dict()
 
 
@@ -517,6 +652,29 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
         help=f"DEPRECATED: also accept certificate-less nodes bearing ${LEGACY_TOKEN_ENV}",
     )
     p.add_argument("--stale-after-s", type=float, default=180)
+    p.add_argument(
+        "--store",
+        default="central.db",
+        help="SQLite file for heartbeats and events (survives a restart; default %(default)s)",
+    )
+    p.add_argument(
+        "--max-events",
+        type=int,
+        default=DEFAULT_MAX_EVENTS,
+        help=f"keep only the newest N events (default {DEFAULT_MAX_EVENTS})",
+    )
+    p.add_argument(
+        "--view-host",
+        default="127.0.0.1",
+        help="Host name allowed for the operator HTML view "
+        "(loopback unless --allow-remote; default %(default)s)",
+    )
+    p.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="allow the operator view at --view-host (needs "
+        f"${READ_TOKEN_ENV}, 16+ characters). Does not change the node-facing --host bind",
+    )
     p.add_argument(
         "--check-config",
         action="store_true",
@@ -538,6 +696,7 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
         report = check_central_config(
             a.cert, a.key, a.client_ca, allow_legacy_token=a.allow_legacy_token, env=env,
             deny_list=a.deny_list, cert_warn_days=a.cert_warn_days,
+            store_path=a.store, max_events=a.max_events,
         )
         print(json.dumps(report, indent=2))
         for e in report["errors"]:
@@ -549,6 +708,15 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
         cert_warn_days = parse_cert_warn_days(a.cert_warn_days)
     except ValueError as e:
         p.error(str(e))
+    read_token = env.get(READ_TOKEN_ENV) or None
+    try:
+        view_bind = resolve_bind(
+            a.view_host, allow_remote=a.allow_remote, token=read_token,
+        )
+    except ValueError as e:
+        p.error(str(e))
+    if a.max_events < 1:
+        p.error("--max-events must be an integer >= 1")
     app, ctx, mode = build_central(
         a.cert,
         a.key,
@@ -558,6 +726,9 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
         stale_after_s=a.stale_after_s,
         deny_list=a.deny_list,
         cert_warn_days=cert_warn_days,
+        store_path=a.store,
+        max_events=a.max_events,
+        view_bind=view_bind,
     )
     srv = make_central_server(app, a.host, a.port, ctx)
     print(f"quietroom-central listening on https://{a.host}:{srv.server_port} ({mode})", flush=True)

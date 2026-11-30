@@ -124,14 +124,21 @@ def open_db(
     busy_timeout_s: float = BUSY_TIMEOUT_S,
     upgrade: Upgrade | None = None,
     row_factory: Any = None,
+    check_same_thread: bool = True,
 ) -> sqlite3.Connection:
     """Open ``path`` (``":memory:"`` works), creating or upgrading it to ``schema``.
 
     Safe to call from any number of threads and processes at once. ``upgrade``
     runs inside the schema transaction, after the columns exist. On any error
     the connection is closed and nothing is half-applied.
+
+    ``check_same_thread`` is passed to ``sqlite3.connect``. Callers that share
+    one connection across threads (serialized with their own lock) must pass
+    ``False``.
     """
-    db = sqlite3.connect(str(path), timeout=busy_timeout_s)
+    db = sqlite3.connect(
+        str(path), timeout=busy_timeout_s, check_same_thread=check_same_thread
+    )
     try:
         if row_factory is not None:
             db.row_factory = row_factory

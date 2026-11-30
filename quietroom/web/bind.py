@@ -12,6 +12,21 @@ _REMOTE_HINT = "(prefer an SSH tunnel or Tailscale to 127.0.0.1)"
 _TOKEN_REQUIRED = "--allow-remote needs QUIETROOM_TOKEN set (16+ chars)"
 
 
+def http_host_name(host_header: str) -> str:
+    """The host name in a Host header, without the port.
+
+    ``rsplit(':', 1)`` is wrong for unbracketed IPv6 (``::1``).
+    """
+    raw = host_header.strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end != -1:
+            return raw[1:end]
+    if raw.count(":") == 1:
+        return raw.rsplit(":", 1)[0]
+    return raw
+
+
 def is_loopback(host: str) -> bool:
     if host in LOOPBACK_HOSTS:
         return True
