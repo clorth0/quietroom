@@ -69,6 +69,18 @@ LEGACY_TOKEN_DOCS = (
     "https://github.com/clorth0/quietroom/blob/main/packaging/fleet-mtls.md"
     "#migration-from-the-shared-token"
 )
+# Operator steps that must finish before 0.5.0 may delete the legacy token.
+# This is a checklist, not a removal: the token still works until then.
+LEGACY_TOKEN_CHECKLIST = (
+    "Every node uses [fleet] auth = \"mtls\" (the default) with a client "
+    "certificate; none set auth = \"legacy-token\".",
+    "GET /api/v1/nodes shows no auth: \"legacy-token\" records.",
+    "GET /healthz.legacy_token_writes stays at 0 for a soak period.",
+    "Restart central without --allow-legacy-token.",
+    "GET /healthz.fleet_clean is true (no legacy-token nodes, no legacy "
+    "writes since start, and --allow-legacy-token is off).",
+    "Remove QUIETROOM_CENTRAL_TOKEN from central and node environments.",
+)
 
 PeerCert = Mapping[str, Any]
 

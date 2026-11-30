@@ -180,9 +180,26 @@ not before 2027-04-01.** Until then:
 - `/healthz.legacy_token_writes` counts accepted legacy writes since start. When it
   stays at 0 and `GET /api/v1/nodes` shows no `auth: "legacy-token"` nodes, follow
   step 4 of the migration;
+- each accepted legacy-token write also prints a WARNING to central's stderr
+  naming the node and the removal plan (the token itself is never logged), and
+  `/healthz.legacy_token_in_use` is true once any such write has been accepted;
+- `/healthz.fleet_clean` is the documented "fleet is clean" check: it is true
+  only when `--allow-legacy-token` is off, `legacy_token_writes` is 0, and no
+  node was last seen with `auth: "legacy-token"`;
 - legacy-mode nodes print the warning with the plan to stderr at startup, and keep
   it in `health.fleet_warnings`.
 
+### 0.5.0 removal checklist
+
+This is a checklist, not a removal. The shared token stays until every step
+below is done, and the code is not removed before 2027-04-01.
+
+1. Every node uses [fleet] auth = "mtls" (the default) with a client certificate; none set auth = "legacy-token".
+2. GET /api/v1/nodes shows no auth: "legacy-token" records.
+3. GET /healthz.legacy_token_writes stays at 0 for a soak period.
+4. Restart central without --allow-legacy-token.
+5. GET /healthz.fleet_clean is true (no legacy-token nodes, no legacy writes since start, and --allow-legacy-token is off).
+6. Remove QUIETROOM_CENTRAL_TOKEN from central and node environments.
 
 ## Persistence and the operator view
 
