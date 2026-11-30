@@ -53,9 +53,12 @@ FLEET_OUTBOX_SCHEMA = Schema(
         "CREATE TABLE IF NOT EXISTS fleet_outbox_meta(key TEXT PRIMARY KEY, value INTEGER)",
     ),
     columns={"fleet_outbox": _OUTBOX_COLUMNS},
+    wal=True,
 )
 DAY_S = 86400.0
-DEFAULT_CERT_WARN_DAYS = 30.0
+DEFAULT_CERT_WARN_DAYS = 30
+# Shared with central's --cert-warn-days (quietroom.central.parse_cert_warn_days).
+CERT_WARN_DAYS_MAX = 365
 
 # The shared bearer token became a deprecated fallback with per-node mTLS (#52).
 # It is kept for migration only; the plan below is printed wherever it is used.

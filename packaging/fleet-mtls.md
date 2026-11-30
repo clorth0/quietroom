@@ -109,7 +109,7 @@ node UUID per line, and `#` starts a comment:
 
 ## Certificate expiry
 
-- **Node.** `[fleet] cert_warn_days` (default 30; 0 disables the warning).
+- **Node.** `[fleet] cert_warn_days` (integer 0-365, default 30; 0 disables the warning). Same range as central's `--cert-warn-days`.
   `quietroom-node` reads its certificate's `notAfter` at startup and reports
   `health.fleet_cert = {not_after, expires_in_s, expiring, expired}`. The heartbeat
   carries the same object. Inside the window, `health.fleet_warnings` gains

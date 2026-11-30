@@ -50,6 +50,7 @@ from werkzeug.serving import BaseWSGIServer, WSGIRequestHandler, make_server
 from quietroom.centralstore import CentralStore, DEFAULT_MAX_EVENTS, load_into
 from quietroom.centralview import VIEW_COOKIE, render_view, token_form
 from quietroom.fleet import (
+    CERT_WARN_DAYS_MAX,
     DAY_S,
     DEFAULT_CERT_WARN_DAYS,
     LEGACY_TOKEN_DEPRECATED_AT,
@@ -70,9 +71,6 @@ READ_TOKEN_ENV = "QUIETROOM_CENTRAL_READ_TOKEN"
 
 def _warn(msg: str) -> None:
     print(f"quietroom-central: WARNING: {msg}", file=sys.stderr, flush=True)
-
-
-CERT_WARN_DAYS_MAX = 365
 
 
 def parse_cert_warn_days(value: object) -> int:
