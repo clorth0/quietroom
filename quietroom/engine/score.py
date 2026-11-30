@@ -31,6 +31,7 @@ from quietroom.engine.detectors.audio_corr import score_audio
 from quietroom.engine.detectors.catalog import score_band_in
 from quietroom.engine.detectors.signatures import score_signatures
 from quietroom.engine.spectrum import Candidate, DetectorResult, Finding
+from quietroom.policy import Policy, apply_policy
 
 if TYPE_CHECKING:
     from quietroom.engine.persistence import HitCount
@@ -117,10 +118,13 @@ def score_candidate(
     bands: list[Band] = BANDS,
     *,
     persistence: HitCount | None = None,
+    policy: Policy | None = None,
+    segment: str | None = None,
 ) -> Finding:
     """Fuse caller-supplied detector results for a candidate into a Finding."""
     finding = _fuse(candidate, results, band_label_for(candidate.center_freq_hz, bands))
-    return _with_persistence(finding, persistence)
+    finding = _with_persistence(finding, persistence)
+    return _with_policy(finding, policy, segment)
 
 
 def assemble_finding(
@@ -129,6 +133,8 @@ def assemble_finding(
     *,
     audio_correlation: float | None = None,
     persistence: HitCount | None = None,
+    policy: Policy | None = None,
+    segment: str | None = None,
 ) -> Finding:
     """Score a candidate through the one roster, labelling its band once.
 
@@ -144,13 +150,37 @@ def assemble_finding(
     None; an investigate re-score supplies the count for the sweep it
     came from. Investigating is not a new sweep, so the count is read,
     not advanced, by the caller.
+
+    ``policy`` is the operator allow/block list from validated config.
+    It is applied last, after persistence, so investigate re-scores
+    see the same adjustment as a live sweep.
     """
     band = label_for(candidate.center_freq_hz, bands)
     results = [detector(candidate, band) for detector in DETECTOR_ROSTER]
     if audio_correlation is not None:
         results.append(score_audio(audio_correlation))
     finding = _fuse(candidate, results, band.label if band else "unknown")
-    return _with_persistence(finding, persistence)
+    finding = _with_persistence(finding, persistence)
+    return _with_policy(finding, policy, segment)
+
+
+
+def _with_policy(
+    finding: Finding, policy: Policy | None, segment: str | None
+) -> Finding:
+    """Apply an operator allow/block list as a final raw-score adjustment."""
+    if policy is None:
+        return finding
+    decision = apply_policy(finding.candidate, policy, segment)
+    if decision.action == "none":
+        return finding
+    raw = finding.raw_score + decision.adjustment
+    breakdown = dict(finding.breakdown)
+    breakdown["policy"] = decision.adjustment
+    reasons = [*finding.reasons, decision.reason]
+    return replace(
+        finding, score=squash(raw), raw_score=raw, reasons=reasons, breakdown=breakdown
+    )
 
 
 def _without_persistence(finding: Finding) -> Finding:

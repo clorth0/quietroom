@@ -29,6 +29,7 @@ from typing import Any
 
 from quietroom.bands import Band
 from quietroom.engine.pipeline import sweep_findings
+from quietroom.policy import Policy
 from quietroom.engine.plan import SweepPlan
 from quietroom.engine.spectrum import Baseline, Finding, PowerSpectrum
 from quietroom.radio.device import Device, DeviceInfo
@@ -143,6 +144,8 @@ def anchor_divergence(
     k: float,
     bands: list[Band],
     min_score: float,
+    policy: Policy | None = None,
+    segment: str | None = None,
 ) -> list[Finding]:
     """Alert-grade emitters in `candidate` that the anchor does not have.
 
@@ -151,7 +154,9 @@ def anchor_divergence(
     quieter than single sweeps, so this is no noisier than live detection.
     """
     as_sweep = PowerSpectrum(candidate.freqs_hz, candidate.mean_dbm, candidate.created_at)
-    found = sweep_findings(as_sweep, anchor, plan, k=k, bands=bands)
+    found = sweep_findings(
+        as_sweep, anchor, plan, k=k, bands=bands, policy=policy, segment=segment
+    )
     return [f for f in found if f.score >= min_score]
 
 

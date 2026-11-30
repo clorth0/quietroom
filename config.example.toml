@@ -105,3 +105,19 @@ heartbeat_s = 60
 # outbox_max_age_s = 604800 # park uploads undelivered this long (7 days); 0 = never
 # outbox_max_attempts = 5   # failures before a row stops blocking the queue; 0 = never
 # flush_budget_s = 15.0     # per tick: no new upload after this many s; (0, 30]
+
+# Known-device policy (optional). Allowlist suppresses a frequency's score
+# (typically below [alerts].min_score); blocklist escalates it. Entries are
+# explicit; nothing is auto-allowlisted. If a frequency matches both, block
+# wins. start/stop accept Hz or "315M"/"2.4G". An optional segment name
+# limits the entry to that [[segments]] table.
+#  [[allow]]
+#  start = "315M"
+#  stop = "316M"
+#  label = "known pager"
+#  segment = "covert-uhf"
+#  [[block]]
+#  start = "308M"
+#  stop = "309M"
+#  label = "suspected analog bug"
+
