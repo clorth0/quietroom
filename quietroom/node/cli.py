@@ -120,7 +120,14 @@ def build_fleet(cfg: NodeConfig, env: Mapping[str, str]) -> tuple[FleetClient, l
     )
 
 
-def _device(demo, cfg=None):
+def _device(demo, cfg=None, recorded=None, radio="auto"):
+    if recorded:
+        from quietroom.radio.recorded import RecordedDevice
+
+        # Same reason as --demo: the node calls sweep() for baseline and live,
+        # so serve the capture's clean sweeps for every baseline cycle first.
+        n = cfg.baseline_cycles * sum(s.enabled for s in cfg.segments) if cfg else None
+        return RecordedDevice.from_path(recorded, n_clean=n)
     if demo:
         from quietroom.radio.recorded import streaming_demo_device
 
@@ -128,9 +135,18 @@ def _device(demo, cfg=None):
         # shorter than baseline_cycles (5), so the demo learned its own bug.
         n = cfg.baseline_cycles * sum(s.enabled for s in cfg.segments) if cfg else 3
         return streaming_demo_device(n_clean=n)
+    if radio == "rtlsdr":
+        from quietroom.radio.rtlsdr import RtlSdrDevice
+
+        return RtlSdrDevice()
+    if radio == "hackrf":
+        from quietroom.radio.hackrf import HackRFDevice
+
+        return HackRFDevice()
+    from quietroom.radio.selftest import probe_available
     from quietroom.radio.hackrf import HackRFDevice
 
-    return HackRFDevice()
+    return probe_available(radio) or HackRFDevice()
 
 
 SMTP_PASSWORD_ENV = "QUIETROOM_SMTP_PASSWORD"
@@ -335,6 +351,22 @@ def main(argv=None):
     p.add_argument("--config", help="TOML node config (see config.example.toml)")
     p.add_argument("--demo", action="store_true", help="run with demo device")
     p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="probe a radio, time one sweep of the first enabled segment, print a report, and exit",
+    )
+    p.add_argument(
+        "--recorded",
+        metavar="DIR",
+        help="replay a capture directory instead of a live radio",
+    )
+    p.add_argument(
+        "--radio",
+        choices=("auto", "hackrf", "rtlsdr"),
+        default="auto",
+        help="with --self-test or a live radio: which device to open (default auto)",
+    )
+    p.add_argument(
         "--check-config",
         action="store_true",
         help="validate the config and that every env secret / mTLS file it needs is present "
@@ -420,6 +452,17 @@ def main(argv=None):
         return 2
     if a.outbox:
         return outbox_command(cfg, a)
+    if a.self_test:
+        from quietroom.radio.selftest import report_to_cli, run_self_test
+
+        segs = [s for s in cfg.segments if s.enabled]
+        plan = segs[0].plan if segs else None
+        dev = None
+        if a.recorded:
+            dev = _device(False, cfg, recorded=a.recorded)
+        return report_to_cli(
+            run_self_test(demo=a.demo, radio=a.radio, device=dev, plan=plan)
+        )
     if a.check_config:
         from quietroom.node.checkconfig import check_node_config
 
@@ -459,7 +502,7 @@ def main(argv=None):
 
     svc = MonitorService(
         cfg,
-        _device(a.demo, cfg),
+        _device(a.demo, cfg, recorded=a.recorded, radio=a.radio),
         # Only --once prints events; a daemon keeping every event would grow forever.
         sink=events.append if a.once else None,
         store=store,

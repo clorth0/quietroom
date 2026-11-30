@@ -11,23 +11,103 @@ from quietroom.radio.device import Device, DeviceInfo
 
 
 class RecordedDevice(Device):
-    """Replays a fixed list of sweeps (cycling) and a fixed IQ buffer."""
+    """Replays a fixed list of sweeps (cycling) and a fixed IQ buffer.
 
-    def __init__(self, sweeps: list[PowerSpectrum], iq: np.ndarray) -> None:
+    ``sweeps`` is what :meth:`sweep` cycles when ``n_clean`` is unset (the
+    original contract). A capture has separate baseline and live lists: then
+    ``sweep()`` serves baseline only, unless ``n_clean`` is set (the node
+    uses the same method for baseline and live, so after ``n_clean`` yields
+    it switches to live). :meth:`live_sweep` always cycles the live list.
+
+    ``strict_plan`` (on by default for :meth:`from_path`) raises if the
+    capture grid does not match the requested plan. Hand-built devices used
+    in tests stay loose: the plan selects nothing, by design.
+    """
+
+    def __init__(
+        self,
+        sweeps: list[PowerSpectrum],
+        iq: np.ndarray,
+        live: list[PowerSpectrum] | None = None,
+        n_clean: int | None = None,
+        info: DeviceInfo | None = None,
+        strict_plan: bool = False,
+    ) -> None:
         if not sweeps:
             raise ValueError("RecordedDevice needs at least one sweep")
+        if n_clean is not None and (isinstance(n_clean, bool) or n_clean < 1):
+            raise ValueError(f"n_clean must be an integer >= 1, got {n_clean!r}")
         self._sweeps = sweeps
-        self._iq = iq
+        self._live = list(live or [])
+        self._iq = np.asarray(iq, dtype=np.complex64).reshape(-1)
+        if self._iq.size == 0:
+            self._iq = np.zeros(1, dtype=np.complex64)
+        self._n_clean = n_clean
+        self._served = 0
+        self._strict_plan = strict_plan
+        self._info = info or DeviceInfo(
+            serial="recorded", board="RecordedDevice", firmware="n/a"
+        )
+
+    @classmethod
+    def from_path(cls, path: str, n_clean: int | None = None) -> RecordedDevice:
+        from quietroom.radio.capturefile import load_capture
+
+        cap = load_capture(path)
+        info = cap.device or DeviceInfo(
+            serial="recorded", board="RecordedDevice", firmware="n/a"
+        )
+        iq = cap.iq if cap.iq is not None else np.zeros(1, dtype=np.complex64)
+        return cls(
+            cap.baseline, iq, live=cap.live, n_clean=n_clean, info=info, strict_plan=True
+        )
 
     def probe(self) -> DeviceInfo:
-        return DeviceInfo(serial="recorded", board="RecordedDevice", firmware="n/a")
+        return self._info
+
+    def _matches(self, plan: SweepPlan, spectrum: PowerSpectrum) -> bool:
+        freqs = spectrum.freqs_hz
+        if len(freqs) < 2:
+            return False
+        return (
+            abs(float(freqs[0]) - plan.start_hz) <= plan.bin_hz
+            and abs(float(freqs[-1]) + (freqs[1] - freqs[0]) - plan.stop_hz)
+            <= 2 * plan.bin_hz
+        )
+
+    def _check(self, plan: SweepPlan, spectrum: PowerSpectrum) -> None:
+        from quietroom.radio.device import DeviceError
+
+        if not self._strict_plan:
+            return
+        if not self._matches(plan, spectrum):
+            raise DeviceError(
+                f"capture grid {float(spectrum.freqs_hz[0]):.0f}-"
+                f"{float(spectrum.freqs_hz[-1]):.0f} Hz does not match the plan "
+                f"{plan.start_hz}-{plan.stop_hz} Hz"
+            )
 
     def sweep(
         self, plan: SweepPlan, cycles: int = 1
     ) -> Iterator[PowerSpectrum]:
-        # Replays fixed sweeps: the plan selects nothing here, by design.
-        for i in range(cycles):
-            yield self._sweeps[i % len(self._sweeps)]
+        live = self._live
+        for _ in range(cycles):
+            if self._n_clean is not None and live and self._served >= self._n_clean:
+                spectrum = live[(self._served - self._n_clean) % len(live)]
+            else:
+                spectrum = self._sweeps[self._served % len(self._sweeps)]
+            self._served += 1
+            self._check(plan, spectrum)
+            yield spectrum
+
+    def live_sweep(self, plan: SweepPlan) -> Iterator[PowerSpectrum]:
+        src = self._live or self._sweeps
+        i = 0
+        while True:
+            spectrum = src[i % len(src)]
+            self._check(plan, spectrum)
+            yield spectrum
+            i += 1
 
     def capture_iq(
         self, center_hz: int, sample_rate: int, n_samples: int
