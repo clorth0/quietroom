@@ -73,6 +73,43 @@ def _warn(msg: str) -> None:
     print(f"quietroom-central: WARNING: {msg}", file=sys.stderr, flush=True)
 
 
+def fleet_clean_report(
+    nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    legacy_token_writes: int,
+    allow_legacy_token: bool,
+) -> dict[str, Any]:
+    """Whether the fleet is ready to drop the legacy token (0.5.0 checklist).
+
+    Clean means three things at once: ``--allow-legacy-token`` is off, no
+    legacy-token write has been accepted since process start, and no stored
+    node was last seen with ``auth == "legacy-token"``. This is a check, not
+    a removal: the token is left in place until the operator finishes the
+    checklist in ``packaging/fleet-mtls.md``.
+    """
+    legacy = [n for n in nodes if n.get("auth") == "legacy-token"]
+    reasons: list[str] = []
+    if allow_legacy_token:
+        reasons.append("--allow-legacy-token is still set")
+    if legacy_token_writes:
+        reasons.append(
+            f"{legacy_token_writes} legacy-token write(s) accepted since start"
+        )
+    if legacy:
+        ids = [str(n.get("node_id") or n.get("node_uuid") or "?") for n in legacy]
+        reasons.append(
+            "node(s) last seen with auth=legacy-token: " + ", ".join(ids)
+        )
+    return {
+        "clean": not reasons,
+        "legacy_token_allowed": bool(allow_legacy_token),
+        "legacy_token_in_use": legacy_token_writes > 0,
+        "legacy_token_writes": int(legacy_token_writes),
+        "legacy_token_nodes": len(legacy),
+        "reasons": reasons,
+    }
+
+
 def parse_cert_warn_days(value: object) -> int:
     """``--cert-warn-days``: whole days from 0 to CERT_WARN_DAYS_MAX; 0 = never warn.
 
@@ -300,6 +337,13 @@ def create_central_app(
             resp.headers["Link"] = f'<{LEGACY_TOKEN_DOCS}>; rel="deprecation"'
             if request.method != "GET" and resp.status_code < 400:
                 counters["legacy_token_writes"] += 1
+                body = request.get_json(silent=True) or {}
+                node = body.get("node_id") or body.get("node_uuid") or "?"
+                _warn(
+                    f"accepted legacy-token {request.method} {request.path} "
+                    f"from node {node} (write {counters['legacy_token_writes']}; "
+                    f"{LEGACY_TOKEN_REMOVAL})"
+                )
         return resp
 
     def _bound(d: dict[str, Any]) -> dict[str, Any]:
@@ -450,13 +494,22 @@ def create_central_app(
             n_nodes = len(nodes)
             n_events = len(events)
             expiring = sum(1 for k in nodes if (_cert(k, now) or {}).get("expiring"))
+            report = fleet_clean_report(
+                list(nodes.values()),
+                legacy_token_writes=counters["legacy_token_writes"],
+                allow_legacy_token=token is not None,
+            )
         return {
             "ok": deny is None or deny["error"] is None,
             "nodes": n_nodes,
             "events": n_events,
             "certs_expiring": expiring,
             "deny_list": deny,
-            "legacy_token_writes": counters["legacy_token_writes"],
+            "legacy_token_writes": report["legacy_token_writes"],
+            "legacy_token_allowed": report["legacy_token_allowed"],
+            "legacy_token_in_use": report["legacy_token_in_use"],
+            "legacy_token_nodes": report["legacy_token_nodes"],
+            "fleet_clean": report["clean"],
         }
 
     return app
