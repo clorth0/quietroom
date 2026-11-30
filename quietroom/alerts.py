@@ -355,6 +355,7 @@ class Outbox:
                     "channel delivered other alerts",
                     int(attempts) + 1,
                 )
+            self.db.commit()
             return False
         self.db.execute("DELETE FROM outbox WHERE id=?", (row_id,))
         self.db.execute(
@@ -362,6 +363,7 @@ class Outbox:
             "ON CONFLICT(channel) DO UPDATE SET last_ok_at=excluded.last_ok_at",
             (self.channel, now),
         )
+        self.db.commit()
         return True
 
     def _suspect(self, attempts):
@@ -373,6 +375,11 @@ class Outbox:
         Stops starting sends after ``flush_batch`` attempts, once ``budget_s``
         seconds (default ``flush_budget_s``) have passed, or once
         ``should_stop()`` is true. Whatever is left stays queued.
+
+        Each delivery, failure, and stale-park is committed before the next
+        send starts, so a SIGKILL mid-flush cannot re-send a row that already
+        went out (fleet already commits per attempt). Delivery is still
+        at-least-once for the send that was in flight when the process died.
         """
         budget = self.flush_budget_s if budget_s is None else float(budget_s)
         deadline = self.monotonic() + budget
@@ -394,6 +401,7 @@ class Outbox:
             ).fetchall():
                 self._park(row_id, now, f"max_age: undelivered for {self.max_age_s:g} s",
                            int(attempts))
+            self.db.commit()
         rows = self.db.execute(
             "SELECT id,payload,attempts,next_attempt_at,last_attempt_at FROM outbox"
             " WHERE channel=? AND parked_at IS NULL ORDER BY id",
