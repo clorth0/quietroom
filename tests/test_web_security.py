@@ -30,6 +30,13 @@ def test_dns_rebinding_host_is_rejected():
     assert r.status_code == 403
 
 
+
+def test_bracketed_ipv6_loopback_host_is_accepted():
+    app, _ = create_app(demo=True)
+    r = app.test_client().get("/", headers={"Host": "[::1]"})
+    assert r.status_code == 200
+
+
 def test_main_refuses_non_loopback_host_without_opt_in(monkeypatch, capsys):
     monkeypatch.setattr(webapp, "_run", lambda *a, **k: pytest.fail("should not run"))
     with pytest.raises(SystemExit):
