@@ -1,0 +1,28 @@
+{
+  "format": "quietroom-capture-v1",
+  "source": "synthetic",
+  "label": "Planted 308 MHz AM carrier against a -95 dBm floor. SYNTHETIC \u2014 not a recording from a real radio. Replace or add fixtures under fixtures/real/ when a bench capture is available.",
+  "created_utc": "2026-11-30T13:05:14Z",
+  "device": {
+    "serial": "demo",
+    "board": "DemoDevice",
+    "firmware": "n/a"
+  },
+  "plan": {
+    "start_hz": 300000000,
+    "stop_hz": 320000000,
+    "bin_hz": 25000,
+    "mode": "search"
+  },
+  "sweeps": {
+    "file": "sweeps.npz",
+    "baseline_count": 5,
+    "live_count": 3
+  },
+  "iq": {
+    "file": "iq.npz",
+    "center_hz": 308000000,
+    "sample_rate": 2000000,
+    "n_samples": 4096
+  }
+}

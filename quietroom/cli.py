@@ -76,6 +76,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--demo", action="store_true",
                         help="run with no hardware using a synthetic planted bug")
+    parser.add_argument("--record", metavar="DIR",
+                        help="write a capture directory (sweeps + optional IQ) and exit")
+    parser.add_argument("--recorded", metavar="DIR",
+                        help="replay a capture directory instead of a live radio")
+    parser.add_argument("--hw-check", action="store_true",
+                        help="probe a radio, time one sweep, print a report, and exit")
+    parser.add_argument("--radio", choices=("auto", "hackrf", "rtlsdr"), default="auto",
+                        help="with --hw-check/--record: which radio to open (default auto)")
     default_plan = SweepPlan.search()
     parser.add_argument("--start", type=parse_freq, default=default_plan.start_hz,
                         help="sweep start frequency (default 300M)")
@@ -108,6 +116,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-hits", type=int, default=2,
                         help="report only emitters seen in at least this many live sweeps")
     args = parser.parse_args(argv)
+    if sum(x is not None and x is not False for x in [args.record, args.recorded]) > 1:
+        parser.error("use only one of --record and --recorded")
+    if args.hw_check and (args.record or args.recorded or args.investigate is not None):
+        parser.error("--hw-check cannot be combined with --record, --recorded or --investigate")
     if args.live_sweeps < 1 or not (1 <= args.min_hits <= args.live_sweeps):
         parser.error("need --live-sweeps >= 1 and 1 <= --min-hits <= --live-sweeps")
     bands = bands_for(args.region)
@@ -123,6 +135,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except ValueError as e:
         parser.error(str(e))
+
+    if args.hw_check:
+        from quietroom.radio.selftest import report_to_cli, run_self_test
+
+        return report_to_cli(run_self_test(demo=args.demo, radio=args.radio, plan=plan))
+
+    if args.record:
+        return _record(args, plan)
+
+    if args.recorded:
+        from quietroom.radio.recorded import RecordedDevice
+
+        recorded = RecordedDevice.from_path(args.recorded)
+        baseline = capture_baseline(recorded, plan, cycles=min(3, args.baseline_cycles))
+        findings = confirmed_findings(
+            recorded, baseline, args.live_sweeps, args.min_hits, plan,
+            live=recorded.live_sweep(plan),
+            bands=bands, k=args.k,
+        )
+        print(format_findings(findings, verbose=args.verbose))
+        return 0
 
     if args.investigate is not None:
         if args.demo:
@@ -166,6 +199,84 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(format_findings(findings, verbose=args.verbose))
     return 0
+
+
+SYNTHETIC_LABEL = (
+    "Planted 308 MHz AM carrier against a -95 dBm floor. SYNTHETIC — not a "
+    "recording from a real radio. Replace or add fixtures under fixtures/real/ "
+    "when a bench capture is available."
+)
+
+
+def _record(args, plan) -> int:
+    from quietroom.radio.capturefile import save_capture
+    from quietroom.radio.device import DeviceError
+    from quietroom.radio.hackrf import HackRFDevice
+    from quietroom.radio.recorded import DEMO_BUG_HZ, demo_device
+    from quietroom.radio.rtlsdr import RtlSdrDevice
+    from quietroom.radio.selftest import probe_available
+
+    dev: Device
+    if args.demo:
+        dev = demo_device()
+        source = "synthetic"
+        label = SYNTHETIC_LABEL
+    else:
+        if args.radio == "hackrf":
+            dev = HackRFDevice(args.lna, args.vga, args.amp)
+            if dev.probe() is None:
+                print("HackRF not detected. Connect it, or use --demo.")
+                return 1
+            source = "hackrf"
+        elif args.radio == "rtlsdr":
+            dev = RtlSdrDevice()
+            if dev.probe() is None:
+                print("RTL-SDR not detected. Connect it, or use --demo.")
+                return 1
+            source = "rtlsdr"
+        else:
+            found = probe_available(args.radio)
+            if found is None:
+                print("No radio detected. Connect a HackRF or RTL-SDR, or use --demo.")
+                return 1
+            dev = found
+            source = "hackrf" if type(dev).__name__ == "HackRFDevice" else "rtlsdr"
+        label = f"Bench capture from {source}."
+    n_base = max(1, args.baseline_cycles)
+    n_live = max(1, args.live_sweeps)
+    baseline = list(dev.sweep(plan, cycles=n_base))
+    live_fn = getattr(dev, "live_sweep", None)
+    if live_fn is not None:
+        gen = live_fn(plan)
+        live = [next(gen) for _ in range(n_live)]
+    else:
+        live = list(dev.sweep(plan, cycles=n_live))
+    if not baseline or not live:
+        print("quietroom: record got no sweeps")
+        return 1
+    iq = None
+    center = int(plan.start_hz + (plan.stop_hz - plan.start_hz) / 2)
+    if args.demo:
+        center = DEMO_BUG_HZ
+    try:
+        iq = dev.capture_iq(center, 2_000_000, 4096)
+    except (DeviceError, OSError):
+        iq = None
+    save_capture(
+        args.record,
+        baseline=baseline,
+        live=live,
+        source=source,
+        label=label,
+        device=dev.probe(),
+        plan=plan,
+        iq=iq,
+        iq_center_hz=center if iq is not None else None,
+        iq_sample_rate=2_000_000 if iq is not None else None,
+    )
+    print(f"wrote {args.record} ({source}, {len(baseline)} baseline, {len(live)} live)")
+    return 0
+
 
 
 if __name__ == "__main__":  # pragma: no cover
