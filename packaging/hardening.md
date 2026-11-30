@@ -97,7 +97,11 @@ Each tick, each channel's flush stops starting sends after 500 attempts
 flush_budget_s` seconds (default 15, at most 30), whichever comes first. The
 send in flight finishes, the rest stay queued in order, and a long backlog or a
 slow-but-up relay (say 1 s a message) drains over several ticks instead of
-holding one past the watchdog.
+holding one past the watchdog. Each delivery, failed attempt, and stale-park
+is committed before the next send starts, so a SIGKILL mid-flush cannot
+re-send a row that already went out. The send that was in flight when the
+process died may still be retried (at-least-once, as before). The fleet
+outbox already commits per attempt.
 
 ## Fleet upload backlog
 
