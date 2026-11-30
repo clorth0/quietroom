@@ -1,5 +1,8 @@
 # Deployment hardening checklist (nodes)
 
+For a Raspberry Pi / Debian node install, start with packaging/pi.md and
+packaging/install.sh.
+
 Implemented in code/packaging: systemd sandboxing + watchdog (packaging/systemd),
 group-scoped SDR USB access (packaging/udev), HMAC-signed staged updates with
 rollback (quietroom/update.py), secret-file permission checks
