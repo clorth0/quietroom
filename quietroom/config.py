@@ -112,7 +112,7 @@ EMAIL_FIELDS = {
     "to": Field("addresses"),
     "username": Field("str", ""),
     "ca_file": Field("str", ""),
-    "timeout_s": Field("float", 10.0, lo=0, lo_open=True),
+    "timeout_s": Field("float", 10.0, lo=0, lo_open=True, hi=30.0),
 }
 FLEET_FIELDS = {
     "base_url": Field("url", "", schemes=("http", "https")),
@@ -122,7 +122,7 @@ FLEET_FIELDS = {
     "key_file": Field("str", ""),
     "ca_file": Field("str", ""),
     "identity_path": Field("str", ""),
-    "cert_warn_days": Field("float", 30.0, lo=0, note="(0 = no warning)"),
+    "cert_warn_days": Field("int", 30, lo=0, hi=365, note="(0 = no warning)"),
     # The node-side queue of undelivered uploads. The row bound cannot be
     # switched off: a node cut off from central must not fill its disk.
     "outbox_max_rows": Field("int", 20_000, lo=1),
@@ -306,8 +306,9 @@ class FleetConfig:
     ``ca_file`` pins the CA that issued central's server certificate.
     ``auth = "legacy-token"``: DEPRECATED shared bearer from the
     ``QUIETROOM_CENTRAL_TOKEN`` env var; ``ca_file`` optionally pins central.
-    ``cert_warn_days``: warn (health, heartbeat) this long before the client
-    certificate expires; 0 disables the warning.
+    ``cert_warn_days``: warn (health, heartbeat) this many whole days (0-365)
+    before the client certificate expires; 0 disables the warning. Same
+    range and type as central's ``--cert-warn-days``.
     ``outbox_max_*``: bounds on the local queue of undelivered uploads (see
     ``quietroom.fleet.FleetClient``).
     """
@@ -319,7 +320,7 @@ class FleetConfig:
     key_file: str = ""
     ca_file: str = ""
     identity_path: str = ""
-    cert_warn_days: float = 30.0
+    cert_warn_days: int = 30
     outbox_max_rows: int = 20_000
     outbox_max_age_s: float = 7 * DAY
     outbox_max_attempts: int = 5

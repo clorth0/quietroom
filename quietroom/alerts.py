@@ -244,6 +244,7 @@ ALERT_OUTBOX_SCHEMA = Schema(
         "CREATE TABLE IF NOT EXISTS outbox_channels(channel TEXT PRIMARY KEY, last_ok_at REAL)",
     ),
     columns={"outbox": _OUTBOX_COLUMNS},
+    wal=True,
 )
 
 

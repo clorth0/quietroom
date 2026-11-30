@@ -129,6 +129,10 @@ class MonitorService:
     def capture_baselines(self):
         now = self.clock()
         for seg in self.config.segments:
+            if self.stop_event is not None and self.stop_event.is_set():
+                if self.last_error is None:
+                    self.last_error = f"baseline capture stopped before {seg.name}"
+                break
             if not seg.enabled:
                 continue
             try:
@@ -279,6 +283,36 @@ class MonitorService:
     def _alert_grade(self, findings: list[Finding]) -> list[Finding]:
         return [f for f in findings if f.score >= self.policy.freeze_score]
 
+    def _collect_baseline_spectra(self, seg: SegmentConfig):
+        """Sweep ``baseline_cycles`` times, or ``None`` if stop cut the capture short.
+
+        A partial capture is discarded, not adopted. ``build_baseline`` will
+        average even a single sweep, so a short list is not a valid floor:
+        any previous baseline stays in place (or none, if this was INITIAL).
+        ``defer`` is left alone; a cancelled capture is not retried as a
+        deferred re-baseline. ``self.last_error`` names how many cycles
+        were thrown away.
+        """
+        wanted = self.config.baseline_cycles
+        spectra = []
+        for s in self.device.sweep(seg.plan, cycles=wanted):
+            spectra.append(s)
+            if self.stop_event is not None and self.stop_event.is_set():
+                break
+        if (
+            self.stop_event is not None
+            and self.stop_event.is_set()
+            and len(spectra) < wanted
+        ):
+            why = (
+                f"partial baseline capture discarded ({len(spectra)} of {wanted} "
+                f"cycles for {seg.name}; previous baseline left in place)"
+            )
+            self.last_error = why
+            self._refusal = why
+            return None
+        return spectra
+
     def _recapture(
         self,
         seg: SegmentConfig,
@@ -310,7 +344,9 @@ class MonitorService:
             why = f"incident active; learning frozen until {_utc(until)} ({until - now:.0f} s)"
             return self._refuse(seg, reason, detail, why, defer)
         old = None if reason is RecaptureReason.FINGERPRINT else self.baselines.get(seg.name)
-        spectra = list(self.device.sweep(seg.plan, cycles=self.config.baseline_cycles))
+        spectra = self._collect_baseline_spectra(seg)
+        if spectra is None:
+            return False
         if not spectra:
             raise DeviceError(f"no baseline sweeps for {seg.name}")
         learned_over: list[float] = []

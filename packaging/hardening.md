@@ -141,13 +141,16 @@ quietroom-node --config /etc/quietroom/config.toml --outbox requeue --channel fl
 
 `SIGTERM` (`systemctl stop`) and `SIGINT` stop the node cleanly. The current
 sweep finishes the segment in progress; segments not yet started are abandoned
-(they run on the next start). The node sends `STOPPING=1` to systemd, makes one
+(they run on the next start). A stop that lands during a baseline capture
+(startup or a later recapture) discards that capture: even one completed
+sweep is not adopted as a floor, and any previous baseline stays in place.
+The node sends `STOPPING=1` to systemd, makes one
 last flush of the alert and fleet outboxes (anything undelivered stays queued on
 disk), closes the outboxes, store and SDR, and exits 0. A clean stop leaves no
 `node.db-wal`/`-shm` behind. The final flush has one budget for all outboxes
 together, `[node] shutdown_flush_s` (default 30 s, at most 45): after it no new
 send starts, and with the send in flight (10 s timeout for webhook and fleet,
-`[alerts.email] timeout_s` for SMTP) the stop still fits the unit's
+`[alerts.email] timeout_s` for SMTP, at most 30 s) the stop still fits the unit's
 `TimeoutStopSec=60`. A stop that lands during a tick's flush cuts that flush
 short, so the two never add up. A second signal during shutdown kills the
 process with the default action.
@@ -161,10 +164,12 @@ spending its whole budget plus one send timeout adds up to more than 90 s per ti
 
 The store, the alert outbox and the fleet outbox all open through
 `quietroom/sqlitedb.py` (`open_db` + a declarative `Schema`). It sets a busy
-timeout, switches the store to WAL with a retry on lock contention, and creates
-and upgrades the schema inside `BEGIN IMMEDIATE`, so two processes opening an old
-file at once (the daemon and `--outbox`/`--check-config`) serialise instead of
-racing; a column another process already added is treated as done. A test
+timeout, switches the store and both outboxes to WAL with a retry on lock
+contention, and creates and upgrades the schema inside `BEGIN IMMEDIATE`, so two
+processes opening an old file at once (the daemon and `--outbox`/`--check-config`)
+serialise instead of racing; a column another process already added is treated as
+done. WAL lets `--outbox list` run during a flush without waiting on the writer's
+busy timeout. A test
 (`tests/test_sqlite_discipline.py`) fails if any other module runs DDL
 (`ALTER/CREATE/DROP`, `PRAGMA journal_mode`), `executescript` or
 `sqlite3.connect`.
